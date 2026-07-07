@@ -40,7 +40,26 @@ const COMMUTE_MODES = [
 ];
 
 function emptyCommute() {
-  return { id: cuid(), from: "", mode: "foot", buses: "", walkTime: "", notes: "", mapsLink: "" };
+  // busTime: manual time-by-bus for "bus" mode.
+  // totalTime: manual overall time (walk + bus combined) for "combined" mode.
+  return { id: cuid(), from: "", mode: "foot", buses: "", walkTime: "", busTime: "", totalTime: "", notes: "", mapsLink: "" };
+}
+
+// Pulls the first number of minutes out of a free-typed time string like
+// "12 min" or "about 20-25 minutes" — used only for sorting, never shown.
+function parseMinutes(s) {
+  if (!s) return null;
+  const m = String(s).match(/(\d+(\.\d+)?)/);
+  return m ? Number(m[1]) : null;
+}
+
+// The single manually-entered time value that represents "how long to get
+// there" for a commute, depending on its mode.
+function commuteMinutes(c) {
+  if (!c) return null;
+  if (c.mode === "foot") return parseMinutes(c.walkTime);
+  if (c.mode === "bus") return parseMinutes(c.busTime);
+  return parseMinutes(c.totalTime);
 }
 
 function cuid() {
@@ -93,8 +112,8 @@ const seedGyms = () => [
       pricing: "https://ironandanchor.example.com/pricing",
     },
     commutes: [
-      { id: cuid(), from: "Bugibba", mode: "bus", buses: "13, 45", walkTime: "", notes: "Bus stops right outside" },
-      { id: cuid(), from: "St. Julian's", mode: "foot", buses: "", walkTime: "12 min", notes: "" },
+      { id: cuid(), from: "Bugibba", mode: "bus", buses: "13, 45", walkTime: "", busTime: "18 min", totalTime: "", notes: "Bus stops right outside", mapsLink: "" },
+      { id: cuid(), from: "St. Julian's", mode: "foot", buses: "", walkTime: "12 min", busTime: "", totalTime: "", notes: "", mapsLink: "" },
     ],
   },
   {
@@ -121,7 +140,7 @@ const seedGyms = () => [
       pricing: "",
     },
     commutes: [
-      { id: cuid(), from: "Bugibba", mode: "combined", buses: "12, 22", walkTime: "6 min", notes: "Walk to the main road, then any bus toward Sliema" },
+      { id: cuid(), from: "Bugibba", mode: "combined", buses: "12, 22", walkTime: "6 min", busTime: "", totalTime: "22 min", notes: "Walk to the main road, then any bus toward Sliema", mapsLink: "" },
     ],
   },
 ];
@@ -192,30 +211,8 @@ function euro(n) {
   return "€" + Number(n).toFixed(0);
 }
 
-// Returns the commute entries on a gym that match a given "from" location
-// (case-insensitive, either string containing the other).
 function hasAnyLink(links) {
   return !!(links && (links.website || links.instagram || links.pricing || links.facebook));
-}
-
-// Normalizes free-typed location text so "St. Julian's", "st julians" and
-// "ST JULIANS " all compare equal — strips accents/punctuation, collapses spaces.
-function normalizeLoc(s) {
-  return (s || "")
-    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-}
-
-function matchCommutes(gym, loc) {
-  const needle = normalizeLoc(loc);
-  if (!needle) return [];
-  return (gym.commutes || []).filter((c) => {
-    const from = normalizeLoc(c.from);
-    if (!from) return false;
-    return from.includes(needle) || needle.includes(from);
-  });
 }
 
 export default function App() {
@@ -226,9 +223,8 @@ export default function App() {
   const [editingId, setEditingId] = useState(null);
 
   const [search, setSearch] = useState("");
-  const [maxPrice, setMaxPrice] = useState("any");
+  const [sortBy, setSortBy] = useState("none");
   const [onlyStarred, setOnlyStarred] = useState(false);
-  const [myLocation, setMyLocation] = useState("");
 
   useEffect(() => {
     (async () => {
@@ -305,23 +301,31 @@ export default function App() {
   }
 
   const filtered = useMemo(() => {
-    const loc = myLocation.trim().toLowerCase();
     let list = gyms.filter((g) => {
       if (search.trim() && !g.name.toLowerCase().includes(search.trim().toLowerCase())) return false;
       if (onlyStarred && !g.bookmarked) return false;
-      if (maxPrice !== "any") {
-        const m = Number(g.prices?.monthly);
-        if (!m || isNaN(m) || m > Number(maxPrice)) return false;
-      }
-      if (loc && !matchCommutes(g, loc).length) return false;
       return true;
     });
-    if (loc) {
-      // Favorites first, then the rest, both reachable from the given location.
-      list = [...list].sort((a, b) => (b.bookmarked ? 1 : 0) - (a.bookmarked ? 1 : 0));
+    if (sortBy === "price-asc" || sortBy === "price-desc") {
+      const dir = sortBy === "price-asc" ? 1 : -1;
+      list = [...list].sort((a, b) => {
+        const pa = Number(a.prices?.monthly);
+        const pb = Number(b.prices?.monthly);
+        const va = isNaN(pa) ? Infinity : pa;
+        const vb = isNaN(pb) ? Infinity : pb;
+        return (va - vb) * dir;
+      });
+    } else if (sortBy === "commute-asc") {
+      // Fastest commute first, using the quickest of a gym's saved routes.
+      // Gyms without any usable time fall to the end.
+      const fastest = (g) => {
+        const times = (g.commutes || []).map(commuteMinutes).filter((t) => t !== null);
+        return times.length ? Math.min(...times) : Infinity;
+      };
+      list = [...list].sort((a, b) => fastest(a) - fastest(b));
     }
     return list;
-  }, [gyms, search, maxPrice, onlyStarred, myLocation]);
+  }, [gyms, search, onlyStarred, sortBy]);
 
   const selectedGym = gyms.find((g) => g.id === selectedId) || null;
   const editingGym = gyms.find((g) => g.id === editingId) || null;
@@ -342,9 +346,8 @@ export default function App() {
             gyms={filtered}
             total={gyms.length}
             search={search} setSearch={setSearch}
-            maxPrice={maxPrice} setMaxPrice={setMaxPrice}
+            sortBy={sortBy} setSortBy={setSortBy}
             onlyStarred={onlyStarred} setOnlyStarred={setOnlyStarred}
-            myLocation={myLocation} setMyLocation={setMyLocation}
             onOpen={(id) => { setSelectedId(id); setView("detail"); }}
             onToggleStar={toggleBookmark}
             onAdd={() => { setEditingId(null); setView("generator"); }}
@@ -444,8 +447,7 @@ function TopNav({ view, onHome, onAdd }) {
   );
 }
 
-function HomeView({ gyms, total, search, setSearch, maxPrice, setMaxPrice, onlyStarred, setOnlyStarred, myLocation, setMyLocation, onOpen, onToggleStar, onAdd, onExportAll, onImportAll }) {
-  const locActive = myLocation.trim().length > 0;
+function HomeView({ gyms, total, search, setSearch, sortBy, setSortBy, onlyStarred, setOnlyStarred, onOpen, onToggleStar, onAdd, onExportAll, onImportAll }) {
   const fileInputRef = useRef(null);
   return (
     <div>
@@ -489,13 +491,11 @@ function HomeView({ gyms, total, search, setSearch, maxPrice, setMaxPrice, onlyS
         </div>
         <div style={styles.filterGroup}>
           <SlidersHorizontal size={15} color="var(--ink-soft)" />
-          <select style={styles.select} value={maxPrice} onChange={(e) => setMaxPrice(e.target.value)}>
-            <option value="any">Any monthly price</option>
-            <option value="30">Up to €30/mo</option>
-            <option value="45">Up to €45/mo</option>
-            <option value="60">Up to €60/mo</option>
-            <option value="90">Up to €90/mo</option>
-            <option value="150">Up to €150/mo</option>
+          <select style={styles.select} value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+            <option value="none">Sort: default</option>
+            <option value="price-asc">Price: low to high</option>
+            <option value="price-desc">Price: high to low</option>
+            <option value="commute-asc">Commute: fastest first</option>
           </select>
         </div>
         <button
@@ -507,21 +507,6 @@ function HomeView({ gyms, total, search, setSearch, maxPrice, setMaxPrice, onlyS
         </button>
       </div>
 
-      <div style={{ ...styles.searchWrap, ...styles.locationWrap, ...(locActive ? styles.locationWrapActive : {}) }}>
-        <Navigation size={16} color={locActive ? "var(--brick)" : "var(--ink-soft)"} />
-        <input
-          style={styles.searchInput}
-          placeholder="Where are you right now? e.g. Bugibba — shows gyms reachable from there"
-          value={myLocation}
-          onChange={(e) => setMyLocation(e.target.value)}
-        />
-        {locActive && (
-          <button onClick={() => setMyLocation("")} style={styles.clearLocBtn} aria-label="Clear location">
-            <X size={14} />
-          </button>
-        )}
-      </div>
-
       {gyms.length === 0 ? (
         <div style={styles.emptyState}>
           <ImageOff size={28} color="var(--ink-soft)" style={{ marginBottom: 10 }} />
@@ -531,9 +516,7 @@ function HomeView({ gyms, total, search, setSearch, maxPrice, setMaxPrice, onlyS
           <p style={{ margin: "6px 0 16px", color: "var(--ink-soft)", fontSize: 14 }}>
             {total === 0
               ? "Add the first one to start comparing."
-              : locActive
-              ? "No gym has a route saved from that location yet. Try clearing it or add a route when editing a gym."
-              : "Try clearing the search or price filter."}
+              : "Try clearing the search or the starred filter."}
           </p>
           {total === 0 && (
             <button onClick={onAdd} style={styles.primaryBtn}>
@@ -548,7 +531,6 @@ function HomeView({ gyms, total, search, setSearch, maxPrice, setMaxPrice, onlyS
             <GymCard
               key={g.id}
               gym={g}
-              myLocation={locActive ? myLocation : ""}
               onOpen={() => onOpen(g.id)}
               onToggleStar={() => onToggleStar(g.id)}
             />
@@ -559,9 +541,9 @@ function HomeView({ gyms, total, search, setSearch, maxPrice, setMaxPrice, onlyS
   );
 }
 
-function GymCard({ gym, myLocation, onOpen, onToggleStar }) {
+function GymCard({ gym, onOpen, onToggleStar }) {
   const equipCount = EQUIPMENT_LIST.filter((e) => gym.equipment?.[e.key]).length;
-  const matches = myLocation ? matchCommutes(gym, myLocation) : [];
+  const commutes = gym.commutes || [];
   return (
     <div className="gymCard" style={styles.card}>
       <div style={styles.cardImageWrap} onClick={onOpen}>
@@ -588,12 +570,12 @@ function GymCard({ gym, myLocation, onOpen, onToggleStar }) {
         {gym.bookmarked && gym.bookmarkLabel && (
           <div style={styles.labelPill}>★ {gym.bookmarkLabel}</div>
         )}
-        {matches.length > 0 && (
+        {commutes.length > 0 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 5, alignItems: "flex-start" }}>
-            {matches.map((m) => (
-              <div key={m.id} style={styles.commuteMatchPill}>
-                <CommuteModeIcon mode={m.mode} size={12} />
-                <span>{commuteSummary(m)}</span>
+            {commutes.map((c) => (
+              <div key={c.id} style={styles.commuteMatchPill}>
+                <CommuteModeIcon mode={c.mode} size={12} />
+                <span>{commuteSummary(c)}</span>
               </div>
             ))}
           </div>
@@ -614,18 +596,24 @@ function CommuteModeIcon({ mode, size = 14, color }) {
 }
 
 function commuteSummary(c) {
-  const parts = [];
+  let detail;
   if (c.mode === "foot") {
-    parts.push(c.walkTime ? `${c.walkTime} on foot` : "On foot");
+    detail = c.walkTime ? `${c.walkTime} on foot` : "On foot";
   } else if (c.mode === "bus") {
-    parts.push(c.buses ? `Bus ${c.buses}` : "By bus");
+    const bits = [];
+    if (c.busTime) bits.push(c.busTime);
+    bits.push(c.buses ? `bus ${c.buses}` : "by bus");
+    detail = bits.join(" · ");
   } else {
     const bits = [];
-    if (c.walkTime) bits.push(`${c.walkTime} walk`);
-    bits.push(c.buses ? `bus ${c.buses}` : "bus");
-    parts.push(bits.join(" + "));
+    if (c.totalTime) bits.push(`${c.totalTime} total`);
+    const legs = [];
+    if (c.walkTime) legs.push(`${c.walkTime} walk`);
+    legs.push(c.buses ? `bus ${c.buses}` : "bus");
+    bits.push(legs.join(" + "));
+    detail = bits.join(" · ");
   }
-  return `From ${c.from}: ${parts.join("")}`;
+  return `From ${c.from}: ${detail}`;
 }
 
 function DetailView({ gym, onBack, onEdit, onDelete, onToggleStar, onLabelChange }) {
@@ -724,9 +712,10 @@ function DetailView({ gym, onBack, onEdit, onDelete, onToggleStar, onLabelChange
                         <div style={styles.commuteFrom}>From {c.from || "—"}</div>
                         <div style={styles.commuteDetail}>
                           {c.mode === "foot" && (c.walkTime ? `${c.walkTime} on foot` : "On foot")}
-                          {c.mode === "bus" && (c.buses ? `Bus ${c.buses}` : "By bus — no numbers noted")}
+                          {c.mode === "bus" &&
+                            `${c.busTime ? c.busTime + " by bus" : "By bus"}${c.buses ? " — bus " + c.buses : ""}`}
                           {c.mode === "combined" &&
-                            `${c.walkTime ? c.walkTime + " walk" : "Walk"} + bus${c.buses ? " " + c.buses : ""}`}
+                            `${c.totalTime ? c.totalTime + " total" : "Total time not noted"} (${c.walkTime ? c.walkTime + " walk" : "walk"} + bus${c.buses ? " " + c.buses : ""})`}
                         </div>
                         {c.notes && <div style={styles.commuteNotes}>{c.notes}</div>}
                       </div>
@@ -872,7 +861,11 @@ function GeneratorView({ existing, onCancel, onSave }) {
         prices: { ...emptyGym().prices, ...(parsed.prices || {}) },
         equipment: { ...emptyGym().equipment, ...(parsed.equipment || {}) },
         links: { ...emptyGym().links, ...(parsed.links || {}) },
-        commutes: Array.isArray(parsed.commutes) ? parsed.commutes.map((c) => ({ ...emptyCommute(), ...c })) : [],
+        commutes: Array.isArray(parsed.commutes)
+          ? parsed.commutes.map((c) => ({ ...emptyCommute(), ...c }))
+          : parsed.commute
+          ? [{ ...emptyCommute(), ...parsed.commute }]
+          : [],
       });
       setImportError("");
       setImportText("");
@@ -1008,7 +1001,7 @@ function GeneratorView({ existing, onCancel, onSave }) {
           <section style={styles.section}>
             <h2 style={styles.h2}>Getting there</h2>
             <p style={{ ...styles.sub, marginTop: -6, marginBottom: 10 }}>
-              Add a route for each starting point you'd travel from — on foot, by bus, or both.
+              Add a route for each starting point you'd travel from — on foot, by bus, or both. All times are typed in by hand, nothing is calculated.
             </p>
             {(gym.commutes || []).map((c) => (
               <div key={c.id} style={styles.commuteEditRow}>
@@ -1017,7 +1010,7 @@ function GeneratorView({ existing, onCancel, onSave }) {
                     style={{ ...styles.input, flex: 1 }}
                     value={c.from}
                     onChange={(e) => updateCommute(c.id, "from", e.target.value)}
-                    placeholder="Starting point, e.g. Bugibba"
+                    placeholder="Starting point / address, e.g. Bugibba"
                   />
                   <select
                     style={{ ...styles.select, ...styles.commuteModeSelect }}
@@ -1038,7 +1031,7 @@ function GeneratorView({ existing, onCancel, onSave }) {
                   </button>
                 </div>
                 <div style={styles.commuteEditBottom}>
-                  {(c.mode === "foot" || c.mode === "combined") && (
+                  {c.mode === "foot" && (
                     <input
                       style={{ ...styles.input, flex: 1 }}
                       value={c.walkTime}
@@ -1046,16 +1039,48 @@ function GeneratorView({ existing, onCancel, onSave }) {
                       placeholder="Walk time, e.g. 10 min"
                     />
                   )}
-                  {(c.mode === "bus" || c.mode === "combined") && (
-                    <input
-                      style={{ ...styles.input, flex: 1 }}
-                      value={c.buses}
-                      onChange={(e) => updateCommute(c.id, "buses", e.target.value)}
-                      placeholder="Bus number(s), e.g. 13, 45"
-                    />
+                  {c.mode === "bus" && (
+                    <>
+                      <input
+                        style={{ ...styles.input, flex: 1 }}
+                        value={c.busTime}
+                        onChange={(e) => updateCommute(c.id, "busTime", e.target.value)}
+                        placeholder="Time by bus, e.g. 18 min"
+                      />
+                      <input
+                        style={{ ...styles.input, flex: 1 }}
+                        value={c.buses}
+                        onChange={(e) => updateCommute(c.id, "buses", e.target.value)}
+                        placeholder="Bus number(s), e.g. 13, 45"
+                      />
+                    </>
                   )}
+                  {c.mode === "combined" && (
+                    <>
+                      <input
+                        style={{ ...styles.input, flex: 1 }}
+                        value={c.walkTime}
+                        onChange={(e) => updateCommute(c.id, "walkTime", e.target.value)}
+                        placeholder="Walk time, e.g. 6 min"
+                      />
+                      <input
+                        style={{ ...styles.input, flex: 1 }}
+                        value={c.buses}
+                        onChange={(e) => updateCommute(c.id, "buses", e.target.value)}
+                        placeholder="Bus number(s), e.g. 12, 22"
+                      />
+                      <input
+                        style={{ ...styles.input, flex: 1 }}
+                        value={c.totalTime}
+                        onChange={(e) => updateCommute(c.id, "totalTime", e.target.value)}
+                        placeholder="Total time (walk + bus), e.g. 22 min"
+                      />
+                    </>
+                  )}
+                </div>
+                <div style={{ marginTop: 8 }}>
                   <input
-                    style={{ ...styles.input, flex: 1 }}
+                    style={styles.input}
                     value={c.notes}
                     onChange={(e) => updateCommute(c.id, "notes", e.target.value)}
                     placeholder="Notes (optional)"
@@ -1161,11 +1186,11 @@ const styles = {
   cardImage: { width: "100%", height: "100%", objectFit: "cover", display: "block" },
   cardImageFallback: { width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--card-alt)" },
   cardStar: { position: "absolute", top: 10, right: 10, background: "rgba(43,36,32,0.55)", border: "none", borderRadius: "50%", width: 30, height: 30, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" },
-  cardBody: { padding: "14px 16px 16px" },
+  cardBody: { padding: "14px 16px 16px", display: "flex", flexDirection: "column", flex: 1 },
   cardTitle: { fontFamily: "var(--font-display)", fontWeight: 700, fontSize: 20, margin: "0 0 4px" },
   cardMeta: { display: "flex", alignItems: "center", gap: 5, fontSize: 13, color: "var(--ink-soft)" },
   labelPill: { display: "inline-block", marginTop: 8, background: "#F3E7CE", color: "var(--brick-dark)", fontSize: 12, fontWeight: 600, padding: "3px 9px", borderRadius: 999 },
-  cardFooter: { display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 12 },
+  cardFooter: { display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "auto", paddingTop: 12 },
   priceTag: { fontFamily: "var(--font-display)", fontWeight: 700, fontSize: 20, color: "var(--brick)" },
   priceTagSuffix: { fontFamily: "var(--font-body)", fontWeight: 500, fontSize: 12, color: "var(--ink-soft)" },
   equipCount: { fontSize: 12, color: "var(--ink-soft)" },
